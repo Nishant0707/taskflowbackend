@@ -1,0 +1,193 @@
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum OrgRole {
+  org_admin
+  member
+}
+
+enum TaskStatus {
+  todo
+  in_progress
+  review
+  done
+}
+
+enum TaskPriority {
+  low
+  medium
+  high
+  urgent
+}
+
+enum OutboxStatus {
+  pending
+  enqueued
+  completed
+  failed
+}
+
+model User {
+  id             String           @id @default(uuid()) @db.Uuid
+  name           String
+  email          String           @unique
+  passwordHash   String           @map("password_hash")
+  createdAt      DateTime         @default(now()) @map("created_at")
+  updatedAt      DateTime         @updatedAt @map("updated_at")
+  memberships    OrgMember[]
+  assignments    TaskAssignment[]
+  comments       Comment[]
+  refreshTokens  RefreshToken[]
+  notifications  NotificationOutbox[]
+
+  @@map("users")
+}
+
+model Organization {
+  id             String           @id @default(uuid()) @db.Uuid
+  name           String
+  createdAt      DateTime         @default(now()) @map("created_at")
+  updatedAt      DateTime         @updatedAt @map("updated_at")
+  memberships    OrgMember[]
+  projects       Project[]
+  refreshTokens  RefreshToken[]
+  notifications  NotificationOutbox[]
+
+  @@map("organizations")
+}
+
+model OrgMember {
+  id        String       @id @default(uuid()) @db.Uuid
+  orgId     String       @db.Uuid @map("org_id")
+  userId    String       @db.Uuid @map("user_id")
+  role      OrgRole      @default(member)
+  createdAt DateTime     @default(now()) @map("created_at")
+  org       Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, userId])
+  // Speeds “which organizations does this user belong to?” lookups.
+  @@index([userId])
+  // Speeds organization member and admin queries.
+  @@index([orgId, role])
+  @@map("org_members")
+}
+
+model Project {
+  id          String       @id @default(uuid()) @db.Uuid
+  orgId       String       @db.Uuid @map("org_id")
+  name        String
+  description String?
+  deletedAt   DateTime?    @map("deleted_at")
+  createdAt   DateTime     @default(now()) @map("created_at")
+  updatedAt   DateTime     @updatedAt @map("updated_at")
+  org         Organization @relation(fields: [orgId], references: [id], onDelete: Restrict)
+  tasks       Task[]
+
+  // Tenant-scoped list queries and soft-delete filtering begin with org_id.
+  @@index([orgId, deletedAt])
+  @@map("projects")
+}
+
+model Task {
+  id          String           @id @default(uuid()) @db.Uuid
+  projectId   String           @db.Uuid @map("project_id")
+  title       String
+  description String?
+  status      TaskStatus       @default(todo)
+  priority    TaskPriority     @default(medium)
+  dueDate     DateTime?        @map("due_date")
+  deletedAt   DateTime?        @map("deleted_at")
+  createdAt   DateTime         @default(now()) @map("created_at")
+  updatedAt   DateTime         @updatedAt @map("updated_at")
+  project     Project          @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  assignments TaskAssignment[]
+  comments    Comment[]
+  notifications NotificationOutbox[]
+
+  // Common project task filters.
+  @@index([projectId, status, deletedAt])
+  @@index([projectId, priority, deletedAt])
+  @@index([dueDate])
+  @@map("tasks")
+}
+
+model TaskAssignment {
+  id           String                @id @default(uuid()) @db.Uuid
+  taskId       String                @db.Uuid @map("task_id")
+  userId       String                @db.Uuid @map("user_id")
+  assignedAt   DateTime              @default(now()) @map("assigned_at")
+  task         Task                  @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  user         User                  @relation(fields: [userId], references: [id], onDelete: Restrict)
+  notification NotificationOutbox?
+
+  @@unique([taskId, userId])
+  // Assignee filter uses user_id frequently.
+  @@index([userId])
+  @@map("task_assignments")
+}
+
+model Comment {
+  id        String   @id @default(uuid()) @db.Uuid
+  taskId    String   @db.Uuid @map("task_id")
+  authorId  String   @db.Uuid @map("author_id")
+  content   String
+  createdAt DateTime @default(now()) @map("created_at")
+  task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  author    User     @relation(fields: [authorId], references: [id], onDelete: Restrict)
+
+  // Task detail pages commonly load comments by task.
+  @@index([taskId, createdAt])
+  @@map("comments")
+}
+
+model RefreshToken {
+  id           String        @id @default(uuid()) @db.Uuid
+  userId       String        @db.Uuid @map("user_id")
+  orgId        String        @db.Uuid @map("org_id")
+  tokenHash    String        @unique @map("token_hash")
+  expiresAt    DateTime      @map("expires_at")
+  revokedAt    DateTime?     @map("revoked_at")
+  replacedById String?       @db.Uuid @map("replaced_by_id")
+  createdAt    DateTime      @default(now()) @map("created_at")
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  org          Organization  @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  replacedBy   RefreshToken? @relation("TokenRotation", fields: [replacedById], references: [id], onDelete: SetNull)
+  replaces     RefreshToken[] @relation("TokenRotation")
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+  @@map("refresh_tokens")
+}
+
+model NotificationOutbox {
+  id           String         @id @default(uuid()) @db.Uuid
+  assignmentId String         @unique @db.Uuid @map("assignment_id")
+  orgId        String         @db.Uuid @map("org_id")
+  taskId       String         @db.Uuid @map("task_id")
+  userId       String         @db.Uuid @map("user_id")
+  recipientEmail String       @map("recipient_email")
+  payload      Json
+  status       OutboxStatus   @default(pending)
+  bullJobId    String?        @unique @map("bull_job_id")
+  lastError    String?        @map("last_error")
+  createdAt    DateTime       @default(now()) @map("created_at")
+  updatedAt    DateTime       @updatedAt @map("updated_at")
+  completedAt  DateTime?      @map("completed_at")
+  assignment   TaskAssignment @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+  org          Organization   @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  task         Task           @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  user         User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([orgId])
+  @@map("notification_outbox")
+}
